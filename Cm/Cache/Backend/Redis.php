@@ -56,9 +56,10 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
     public const DEFAULT_CONNECT_RETRIES = 1;
 
     public const LUA_SAVE_SH1 = '1aa53383846dbeb66b01e7f17908449a96ddf717';
-    public const LUA_CLEAN_SH1 = '321be2370adbc52c83c52a33b72921111a989a6d';
+    public const LUA_CLEAN_SH1 = '00fde01c28810fa4f6eccb9245649dd589819fb0';
     public const LUA_GC_SH1 = '0a71531291ec58a1b116d9787370b9179808a633';
     public const LUA_SAFE_DELETE_TAG_KEY_SH1 = '9af41155cf293a95fd1a39368fecfbe408362380';
+    public const LUA_FORGET_EMPTY_TAG_SH1 = 'fa5acfe31c7641d4dde7a65b37f6a22e3b226c4e';
 
     public const LUA_SAVE_SCRIPT =
         "--!df flags=allow-undeclared-keys\n" .
@@ -82,22 +83,39 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
         "return '' ".
         "end";
 
+    /**
+     * KEYS: tags; ARGV: 1 PREFIX_TAG_IDS, 2 PREFIX_KEY, 3 SET_TAGS, 4 SET_IDS, 5 notMatchingTags, 6 lua_max_c_stack
+     *
+     * The records are removed with one UNLINK per lua_max_c_stack ids rather than one per id. On Redis that makes
+     * little difference, on Dragonfly every command of a script on another key is expensive.
+     */
     public const LUA_CLEAN_SCRIPT =
         "--!df flags=allow-undeclared-keys\n" .
-        "for i = 1, #KEYS, ARGV[6] do " .
-        "local prefixedTags = {} " .
-        "for x, tag in ipairs(KEYS) do " .
-        "prefixedTags[x] = ARGV[1]..tag " .
+        "local tagPrefix, keyPrefix, maxStack = ARGV[1], ARGV[2], tonumber(ARGV[6]) " .
+        "for i = 1, #KEYS, maxStack do " .
+        "local j = math.min(#KEYS, i + maxStack - 1) " .
+        "local tagKeys = {} " .
+        "for x = i, j do " .
+        "tagKeys[#tagKeys + 1] = tagPrefix..KEYS[x] " .
         "end " .
-        "local keysToDel = redis.call('SUNION', unpack(prefixedTags, i, math.min(#prefixedTags, i + ARGV[6] - 1))) " .
-        "for _, keyname in ipairs(keysToDel) do " .
-        "redis.call('UNLINK', ARGV[2]..keyname) " .
+        "local ids " .
+        "if i == j then " .
+        "ids = redis.call('SMEMBERS', tagKeys[1]) " .
+        "else " .
+        "ids = redis.call('SUNION', unpack(tagKeys)) " .
+        "end " .
+        "for a = 1, #ids, maxStack do " .
+        "local b = math.min(#ids, a + maxStack - 1) " .
         "if (ARGV[5] == '1') then " .
-        "redis.call('SREM', ARGV[4], keyname) " .
+        "redis.call('SREM', ARGV[4], unpack(ids, a, b)) " .
         "end " .
+        "for x = a, b do " .
+        "ids[x] = keyPrefix..ids[x] " .
         "end " .
-        "redis.call('UNLINK', unpack(prefixedTags, i, math.min(#prefixedTags, i + ARGV[6] - 1))) " .
-        "redis.call('SREM', ARGV[3], unpack(KEYS, i, math.min(#KEYS, i + ARGV[6] - 1))) " .
+        "redis.call('UNLINK', unpack(ids, a, b)) " .
+        "end " .
+        "redis.call('UNLINK', unpack(tagKeys)) " .
+        "redis.call('SREM', ARGV[3], unpack(KEYS, i, j)) " .
         "end " .
         "return true";
 
@@ -111,6 +129,19 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
         "end " .
         "end " .
         "return existsNow";
+
+    /**
+     * KEYS: 1 id set of the tag, 2 SET_TAGS; ARGV: 1 tag
+     *
+     * Takes a tag out of the set of tags unless it has ids. The check and the removal have to be one step: a save
+     * may give the tag an id at any time.
+     */
+    public const LUA_FORGET_EMPTY_TAG_SCRIPT =
+        "--!df flags=allow-undeclared-keys\n" .
+        "if redis.call('EXISTS', KEYS[1]) == 0 then " .
+        "return redis.call('SREM', KEYS[2], ARGV[1]) " .
+        "end " .
+        "return 0";
 
     /** @var Credis_Client */
     protected $_redis;
@@ -1038,12 +1069,14 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
 
             } while ($cursor !== 0 && $cursor !== null);
 
-            // Delete tag entirely if nothing remains
+            // Forget the tag if nothing remains. Its id set is gone by itself once the last id was removed from it,
+            // and must not be deleted here: ids that were added to it since it was scanned would be lost, and their
+            // records could no longer be cleaned by this tag.
             if ($totalNotExpired === 0) {
-                $this->_redis->pipeline()->multi();
-                $this->_redis->unlink($tagKey);
-                $this->_redis->sRem(self::SET_TAGS, $tag);
-                $this->_redis->exec();
+                $keys = array($tagKey, self::SET_TAGS);
+                if (is_null($this->_redis->evalSha(self::LUA_FORGET_EMPTY_TAG_SH1, $keys, array($tag)))) {
+                    $this->_redis->eval(self::LUA_FORGET_EMPTY_TAG_SCRIPT, $keys, array($tag));
+                }
             }
 
             // Give Redis some time to handle other requests
@@ -1532,7 +1565,7 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
     public function ___checkScriptsExist()
     {
         $scripts = [];
-        $result = $this->_redis->script('exists', self::LUA_SAVE_SH1, self::LUA_CLEAN_SH1, self::LUA_GC_SH1, self::LUA_SAFE_DELETE_TAG_KEY_SH1);
+        $result = $this->_redis->script('exists', self::LUA_SAVE_SH1, self::LUA_CLEAN_SH1, self::LUA_GC_SH1, self::LUA_SAFE_DELETE_TAG_KEY_SH1, self::LUA_FORGET_EMPTY_TAG_SH1);
         if ($result[0] ?? false) {
             $scripts[] = 'save';
         }
@@ -1544,6 +1577,9 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
         }
         if ($result[3] ?? false) {
             $scripts[] = 'safeDeleteTagKey';
+        }
+        if ($result[4] ?? false) {
+            $scripts[] = 'forgetEmptyTag';
         }
         return $scripts;
     }

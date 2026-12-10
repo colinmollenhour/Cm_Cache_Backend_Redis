@@ -220,6 +220,44 @@ class RedisBackendTest extends CommonExtendedBackendTest
     }
 
     /**
+     * With use_lua the records are removed lua_max_c_stack ids at a time, and the tags are processed
+     * lua_max_c_stack at a time. Neither number divides evenly here.
+     */
+    public function testCleanModeMatchingAnyTagsInBatches(): void
+    {
+        $options = $this->getBackendOptions();
+        $options['lua_max_c_stack'] = 4;
+        $instance = new Cm_Cache_Backend_Redis($options);
+
+        $tags = array();
+        $ids = array();
+        for ($t = 0; $t < 6; $t++) {
+            $tags[] = 'batch'.$t;
+            for ($i = 0; $i < 7; $i++) {
+                $ids[] = "batch{$t}_{$i}";
+                $this->assertTrue($instance->save('foo', "batch{$t}_{$i}", array('batch'.$t, 'batch_kept')));
+            }
+        }
+        $this->assertTrue($instance->save('foo', 'batch_other', array('batch_kept')));
+        $this->assertCount(42, $instance->getIdsMatchingAnyTags($tags));
+
+        $this->assertTrue($instance->clean(Zend_Cache::CLEANING_MODE_MATCHING_ANY_TAG, $tags));
+        foreach ($ids as $id) {
+            $this->assertFalse($instance->load($id), "$id is still stored");
+        }
+        $this->assertCount(0, array_intersect($ids, $instance->getIds()));
+        $this->assertCount(0, array_intersect($tags, $instance->getTags()));
+        $this->assertEquals('foo', $instance->load('batch_other'));
+        $this->assertContains('batch_other', $instance->getIds());
+        $this->assertContains('batch_kept', $instance->getTags());
+
+        // A single tag takes another path in the script
+        $this->assertTrue($instance->clean(Zend_Cache::CLEANING_MODE_MATCHING_ANY_TAG, array('batch_kept')));
+        $this->assertFalse($instance->load('batch_other'));
+        $this->assertNotContains('batch_other', $instance->getIds());
+    }
+
+    /**
      * A matchingAnyTag clean that matches more ids than remove_chunk_size commits one transaction
      * per chunk. Without Lua this used to throw "A pipeline is already in use" in standalone mode
      * and left the connection stuck in pipeline mode, so every later command failed as well.
@@ -260,8 +298,9 @@ class RedisBackendTest extends CommonExtendedBackendTest
 
         $this->_instance->___scriptFlush();
         $this->_instance->clean(Zend_Cache::CLEANING_MODE_OLD);
-        // The new iterative GC loads the safeDeleteTagKey script
-        $this->assertEquals(['safeDeleteTagKey'], $this->_instance->___checkScriptsExist());
+        // The iterative GC loads the safeDeleteTagKey script, and the forgetEmptyTag script because saving 'bar'
+        // with other tags above took the only id out of tag4
+        $this->assertEquals(['safeDeleteTagKey', 'forgetEmptyTag'], $this->_instance->___checkScriptsExist());
 
         $this->_instance->___scriptFlush();
         $this->_instance->clean(Zend_Cache::CLEANING_MODE_MATCHING_ANY_TAG, ['x']);
@@ -346,5 +385,56 @@ class RedisBackendTest extends CommonExtendedBackendTest
             "LUA_SAFE_DELETE_TAG_KEY_SH1 hash does not match the LUA_SAFE_DELETE_TAG_KEY_SCRIPT content. " .
             "Expected: {$expectedSafeDeleteSha1}, Got: " . Cm_Cache_Backend_Redis::LUA_SAFE_DELETE_TAG_KEY_SH1
         );
+
+        $this->assertEquals(
+            sha1(Cm_Cache_Backend_Redis::LUA_FORGET_EMPTY_TAG_SCRIPT),
+            Cm_Cache_Backend_Redis::LUA_FORGET_EMPTY_TAG_SH1,
+            "LUA_FORGET_EMPTY_TAG_SH1 hash does not match the LUA_FORGET_EMPTY_TAG_SCRIPT content."
+        );
+    }
+
+    /**
+     * The garbage collection used to delete the id set of a tag when all ids it had found in it were expired.
+     * An id that a save added to the tag in the meantime was lost with it, so cleaning by that tag left its record.
+     */
+    public function testGarbageCollectionKeepsIdsAddedToTagWhileCollecting(): void
+    {
+        if (! $this->useLua) {
+            $this->markTestSkipped('Tests the garbage collection that is used when use_lua is enabled');
+        }
+
+        $collector = new class ($this->getBackendOptions()) extends Cm_Cache_Backend_Redis {
+            /** @var Cm_Cache_Backend_Redis|null */
+            public $saver;
+
+            // Called for the expired id, after the ids of the tag were scanned and before the tag is dealt with
+            protected function _evalSafeDeleteTagKeyWithEval($keyName, $tagKey, $id)
+            {
+                if ($this->saver) {
+                    $this->saver->save('new', 'gc_new', array('gc_race_tag'));
+                    $this->saver = null;
+                }
+                return parent::_evalSafeDeleteTagKeyWithEval($keyName, $tagKey, $id);
+            }
+        };
+        $collector->saver = new Cm_Cache_Backend_Redis($this->getBackendOptions());
+
+        $this->_instance->save('old', 'gc_old', array('gc_race_tag'));
+        $this->_instance->___expire('gc_old');
+        $this->assertTrue($collector->clean(Zend_Cache::CLEANING_MODE_OLD));
+        $this->assertNull($collector->saver);
+
+        $this->assertEquals('new', $this->_instance->load('gc_new'));
+        $this->assertEquals(array('gc_new'), $this->_instance->getIdsMatchingTags(array('gc_race_tag')));
+        $this->assertContains('gc_race_tag', $this->_instance->getTags());
+        $this->_instance->clean(Zend_Cache::CLEANING_MODE_MATCHING_ANY_TAG, array('gc_race_tag'));
+        $this->assertFalse($this->_instance->load('gc_new'));
+
+        // A tag that really has no ids left is still forgotten
+        $this->_instance->save('old', 'gc_old', array('gc_empty_tag'));
+        $this->_instance->___expire('gc_old');
+        $this->assertContains('gc_empty_tag', $this->_instance->getTags());
+        $this->_instance->clean(Zend_Cache::CLEANING_MODE_OLD);
+        $this->assertNotContains('gc_empty_tag', $this->_instance->getTags());
     }
 }
