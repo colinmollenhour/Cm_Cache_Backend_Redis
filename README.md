@@ -31,11 +31,22 @@ composer require colinmollenhour/cache-backend-redis
 
 ### modman
 
-It is not the recommended method, but you may install via [modman](https://github.com/colinmollenhour/modman):
+For a legacy Magento installation managed with [modman](https://github.com/colinmollenhour/modman), run:
 
 ```shell
 modman clone https://github.com/colinmollenhour/Cm_Cache_Backend_Redis
 ```
+
+The modman mapping deploys the bundled Credis Git submodule to Magento's `lib/Credis`. If the
+submodule directory in the checkout is empty, run the following from the module checkout, then
+redeploy the module with modman.
+
+```shell
+git submodule update --init --recursive
+```
+
+For Composer installations, `colinmollenhour/credis` is installed as a package dependency and
+loaded through Composer's autoloader. Use the Composer instructions above for that workflow.
 
 # CONFIGURATION
 
