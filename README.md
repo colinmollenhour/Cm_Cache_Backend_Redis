@@ -1,5 +1,5 @@
 This `Zend_Cache` backend allows you to use a Redis server as a central cache storage. Tags are fully supported
-without the use of `TwoLevels` cache so this backend is great for use on a single machine or in a cluster.
+without the use of `TwoLevels` cache. Use a standalone Redis primary or a primary with optional read replicas.
 Works with any Zend Framework project including all versions of Magento!
 
 # FEATURES
@@ -160,6 +160,17 @@ with multiple addresses separated by a comma.
             <timeout>0.5</timeout>
           </backend_options>
         </cache>
+
+### Redis Cluster
+
+This backend requires a single writable primary for cache records and tag indexes. Use standalone
+Redis, Redis Sentinel with an unsharded primary, or ElastiCache with cluster mode disabled.
+
+Redis Cluster distributes keys across hash slots and sends `MOVED` or `ASK` replies when a client
+contacts the wrong node. This backend cannot follow those redirects, and its multi-key cache and
+tag operations require keys to share a hash slot in Cluster mode. Choosing database 0 or using a single node
+address within a sharded cluster does not enable Redis Cluster support. See the
+[Redis Cluster specification](https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/).
 
 ### ElastiCache
 
