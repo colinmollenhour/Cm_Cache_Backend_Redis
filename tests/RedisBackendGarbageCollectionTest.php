@@ -319,9 +319,12 @@ class RedisBackendGarbageCollectionTest extends TestCase
     }
 
     /**
-     * @dataProvider luaOptions
+     * A tag whose scan ends at once with the cursor "0" has no ids, and is forgotten without deleting anything:
+     * with Lua by the script that checks and forgets in one step, without Lua by checking again after the removal.
+     *
+     * @dataProvider forgetEmptyTagOptions
      */
-    public function testStringZeroCursorDeletesEmptyTag(bool $useLua): void
+    public function testStringZeroCursorForgetsEmptyTag(bool $useLua, array $execResult, array $expected): void
     {
         $redis = $this->getMockBuilder(Credis_Client::class)->disableOriginalConstructor()
             ->onlyMethods(array('__call', 'sscan'))->getMock();
@@ -331,19 +334,49 @@ class RedisBackendGarbageCollectionTest extends TestCase
             return array();
         });
         $commands = array();
-        $redis->method('__call')->willReturnCallback(function ($command) use ($redis, &$commands) {
-            $command = strtolower($command);
-            if ($command === 'script') {
-                return array(1);
+        $pipeline = false;
+        $redis->method('__call')->willReturnCallback(
+            function ($command, $args) use ($redis, &$commands, &$pipeline, $execResult) {
+                $command = strtolower($command);
+                if ($command === 'script') {
+                    return array(1);
+                }
+                if ($command === 'smembers') {
+                    return array('tag');
+                }
+                $commands[] = $command . ($command === 'evalsha' ? '' : ' ' . implode(' ', $args));
+                switch ($command) {
+                    case 'pipeline':
+                        $pipeline = true;
+                        return $redis;
+                    case 'exec':
+                        $pipeline = false;
+                        return $execResult;
+                    case 'exists':
+                        return $pipeline ? $redis : 0;
+                    case 'evalsha':
+                        $this->assertSame(Cm_Cache_Backend_Redis::LUA_FORGET_EMPTY_TAG_SH1, $args[0]);
+                        $this->assertSame(array('zc:ti:tag', 'zc:tags'), $args[1]);
+                        $this->assertSame(array('tag'), $args[2]);
+                        return 1;
+                    default:
+                        return $redis;
+                }
             }
-            if ($command === 'smembers') {
-                return array('tag');
-            }
-            $commands[] = $command;
-            return $command === 'exec' ? array(1, 1) : $redis;
-        });
+        );
         $this->assertTrue($this->backendWithClient($redis, $useLua)->clean(Zend_Cache::CLEANING_MODE_OLD));
-        $this->assertSame(array('pipeline', 'multi', 'unlink', 'srem', 'exec'), $commands);
+        $this->assertSame($expected, $commands);
+    }
+
+    public function forgetEmptyTagOptions(): array
+    {
+        $forget = array('exists zc:ti:tag', 'pipeline ', 'srem zc:tags tag', 'exists zc:ti:tag', 'exec ');
+        return array(
+            'lua' => array(true, array(), array('evalsha')),
+            'non-lua' => array(false, array(1, 0), $forget),
+            // A save gave the tag an id between the check and the removal, so the tag is put back
+            'non-lua-saved-meanwhile' => array(false, array(1, 1), array_merge($forget, array('sadd zc:tags tag'))),
+        );
     }
 
     public function invalidPipelineOptions(): array
@@ -399,21 +432,23 @@ class RedisBackendGarbageCollectionTest extends TestCase
         });
         $lookups = 0;
         $removedTags = array();
-        $results = array(array(0), array(1, 1), array(1, 1), array(1));
+        // EXISTS of the id, removal from the first tag and the set of ids, forgetting the first tag, EXISTS again
+        $results = array(array(0), array(1, 1), array(1, 0), array(1));
         $redis->method('__call')->willReturnCallback(
             function ($command, $args) use ($redis, &$lookups, &$removedTags, &$results) {
                 switch (strtolower($command)) {
                     case 'smembers':
                         return array('first', 'second');
                     case 'exists':
+                        if (strpos($args[0], Cm_Cache_Backend_Redis::PREFIX_TAG_IDS) === 0) {
+                            return 0;
+                        }
                         $lookups++;
                         return $redis;
                     case 'srem':
                         $removedTags[] = $args[0];
                         return $redis;
                     case 'pipeline':
-                    case 'multi':
-                    case 'unlink':
                         return $redis;
                     case 'exec':
                         return array_shift($results);

@@ -399,22 +399,18 @@ class RedisBackendTest extends CommonExtendedBackendTest
      */
     public function testGarbageCollectionKeepsIdsAddedToTagWhileCollecting(): void
     {
-        if (! $this->useLua) {
-            $this->markTestSkipped('Tests the garbage collection that is used when use_lua is enabled');
-        }
-
         $collector = new class ($this->getBackendOptions()) extends Cm_Cache_Backend_Redis {
             /** @var Cm_Cache_Backend_Redis|null */
             public $saver;
 
             // Called for the expired id, after the ids of the tag were scanned and before the tag is dealt with
-            protected function _evalSafeDeleteTagKeyWithEval($keyName, $tagKey, $id)
+            protected function _removeExpiredIdsFromTag($tagKey, array $ids)
             {
-                if ($this->saver) {
+                if ($this->saver && $tagKey === self::PREFIX_TAG_IDS . 'gc_race_tag') {
                     $this->saver->save('new', 'gc_new', array('gc_race_tag'));
                     $this->saver = null;
                 }
-                return parent::_evalSafeDeleteTagKeyWithEval($keyName, $tagKey, $id);
+                parent::_removeExpiredIdsFromTag($tagKey, $ids);
             }
         };
         $collector->saver = new Cm_Cache_Backend_Redis($this->getBackendOptions());

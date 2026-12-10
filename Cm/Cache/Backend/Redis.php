@@ -939,6 +939,11 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
             $this->_loadSafeDeleteTagKeyScript();
         }
 
+        // phpredis before 4.0 answers EXISTS with a boolean, so there false does not mean that the command failed
+        $version = phpversion('redis');
+        $booleanExists = $version !== false && version_compare($version, '4.0.0', '<')
+            && empty($this->_clientOptions->forceStandalone);
+
         $allTags = (array) $this->_redis->sMembers(self::SET_TAGS);
         $exists = array(); // Global cache to reduce redundant EXISTS calls
 
@@ -948,6 +953,7 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
             // Credis handles this abstraction via the cursor parameter passed by reference
             $cursor = null;
             $totalNotExpired = 0;
+            $pages = 0;
 
             do {
                 // Use SSCAN to iterate through members in chunks
@@ -957,6 +963,9 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
                 if ($members === false) {
                     break;
                 }
+                $pages++;
+
+                // A page may be empty although the scan is not finished
                 if (empty($members)) {
                     continue;
                 }
@@ -983,7 +992,7 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
 
                     foreach ($toLookup as $index => $id) {
                         $existsVal = $pipelineResults[$index];
-                        if (!is_int($existsVal) && $existsVal !== true && !($existsVal === false && $this->_usesLegacyPhpRedis())) {
+                        if (!is_int($existsVal) && $existsVal !== true && !($existsVal === false && $booleanExists)) {
                             throw new CredisException('Invalid EXISTS pipeline result during garbage collection.');
                         }
                         $existsVal = (int) $existsVal;
@@ -1008,53 +1017,87 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
                 }
 
                 if (!empty($expiredIds)) {
-                    $expiredChunks = array_chunk($expiredIds, $this->_gcRemoveChunkSize);
-                    foreach ($expiredChunks as $chunk) {
-                        $this->_redis->pipeline();
-                        if ($this->_useLua) {
-                            foreach ($chunk as $id) {
-                                // Use eval directly in pipeline (evalSha in pipeline doesn't allow fallback)
-                                $this->_evalSafeDeleteTagKeyWithEval(self::PREFIX_KEY . $id, $tagKey, $id);
-                            }
-                        } else {
-                            // A save after this batch's EXISTS and before SREM can lose tag and global ID memberships.
-                            $this->_redis->sRem($tagKey, $chunk);
-                            if ($this->_notMatchingTags) {
-                                $this->_redis->sRem(self::SET_IDS, $chunk);
-                            }
-                        }
-                        $this->_redis->exec();
-                    }
+                    $this->_removeExpiredIdsFromTag($tagKey, $expiredIds);
                 }
 
             } while ((string) $cursor !== '0' && $cursor !== null);
 
-            // Forget the tag if nothing remains. Its id set is gone by itself once the last id was removed from it,
-            // and must not be deleted here: ids that were added to it since it was scanned would be lost, and their
-            // records could no longer be cleaned by this tag.
+            // Forget the tag if its scan was completed and nothing remains
             if ($members !== false && (string) $cursor === '0' && $totalNotExpired === 0) {
-                $keys = array($tagKey, self::SET_TAGS);
-                if (is_null($this->_redis->evalSha(self::LUA_FORGET_EMPTY_TAG_SH1, $keys, array($tag)))) {
-                    $this->_redis->eval(self::LUA_FORGET_EMPTY_TAG_SCRIPT, $keys, array($tag));
-                }
+                $this->_forgetEmptyTag($tag, $tagKey);
             }
 
-            // Give Redis some time to handle other requests
-            usleep(1000);
+            // Give Redis some time to handle other requests after a tag that took several commands to scan.
+            // A tag that fits in one page costs Redis next to nothing, and with many such tags the pauses
+            // would add up to most of the run.
+            if ($pages > 1) {
+                usleep(1000);
+            }
         }
 
         unset($exists);
     }
 
-    private function _usesLegacyPhpRedis()
+    /**
+     * Remove ids whose records were found to be gone from the id set of a tag, and from the set of all ids
+     *
+     * @param string $tagKey Tag set key
+     * @param array $ids
+     */
+    protected function _removeExpiredIdsFromTag($tagKey, array $ids)
     {
-        static $legacy;
-        if ($legacy === null) {
-            $version = phpversion('redis');
-            $legacy = $version !== false && version_compare($version, '4.0.0', '<');
+        foreach (array_chunk($ids, $this->_gcRemoveChunkSize) as $chunk) {
+            $this->_redis->pipeline();
+            if ($this->_useLua) {
+                foreach ($chunk as $id) {
+                    // The script removes an id only if its record is still gone.
+                    // Use eval directly in pipeline (evalSha in pipeline doesn't allow fallback)
+                    $this->_evalSafeDeleteTagKeyWithEval(self::PREFIX_KEY . $id, $tagKey, $id);
+                }
+            } else {
+                // Not atomic: an id that is saved again after its EXISTS and before this SREM loses these memberships
+                $this->_redis->sRem($tagKey, $chunk);
+                if ($this->_notMatchingTags) {
+                    $this->_redis->sRem(self::SET_IDS, $chunk);
+                }
+            }
+            $this->_redis->exec();
+        }
+    }
+
+    /**
+     * Take a tag whose ids are all gone out of the set of tags
+     *
+     * The id set of the tag is gone by itself once the last id was removed from it, and must not be deleted here:
+     * ids that a save added to it since it was scanned would be lost, and their records could no longer be cleaned
+     * by this tag. So the tag is only forgotten if its id set does not exist.
+     *
+     * @param string $tag
+     * @param string $tagKey Tag set key
+     */
+    protected function _forgetEmptyTag($tag, $tagKey)
+    {
+        if ($this->_useLua) {
+            $keys = array($tagKey, self::SET_TAGS);
+            if (is_null($this->_redis->evalSha(self::LUA_FORGET_EMPTY_TAG_SH1, $keys, array($tag)))) {
+                $this->_redis->eval(self::LUA_FORGET_EMPTY_TAG_SCRIPT, $keys, array($tag));
+            }
+            return;
         }
 
-        return $legacy && empty($this->_clientOptions->forceStandalone);
+        // Without a script the check and the removal are separate steps, so check again afterwards: a save that
+        // gave the tag an id in between ran either before the removal, in which case the tag is put back here, or
+        // after it, in which case the save added the tag itself.
+        if ($this->_redis->exists($tagKey)) {
+            return;
+        }
+        $this->_redis->pipeline();
+        $this->_redis->sRem(self::SET_TAGS, $tag);
+        $this->_redis->exists($tagKey);
+        $result = $this->_redis->exec();
+        if (! empty($result[1])) {
+            $this->_redis->sAdd(self::SET_TAGS, $tag);
+        }
     }
 
     /**
