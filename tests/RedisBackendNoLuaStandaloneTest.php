@@ -24,11 +24,11 @@ class RedisBackendNoLuaStandaloneTest extends RedisBackendNoLuaTest
             }
         });
 
-        $backend = new class ($redis) extends Cm_Cache_Backend_Redis {
-            public function __construct(Credis_Client $redis)
+        $backend = new class ($redis, $this->getBackendOptions()) extends Cm_Cache_Backend_Redis {
+            public function __construct(Credis_Client $redis, array $options)
             {
+                parent::__construct($options);
                 $this->_redis = $redis;
-                $this->_useLua = false;
             }
         };
 
