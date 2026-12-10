@@ -866,7 +866,6 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
         $scanKey = $tagKeys[$smallestTag];
         $tagCount = count($tagKeys);
         $batchSize = max(1, intdiv($this->_gcScanCount, $tagCount));
-        $pipelineTransaction = !extension_loaded('redis') || !empty($this->_clientOptions->forceStandalone);
         $cursor = null;
         do {
             $previousCursor = $cursor;
@@ -884,22 +883,7 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
             }
 
             foreach (array_chunk($ids, $batchSize) as $batch) {
-                // Read each candidate's memberships in one transaction so concurrent saves
-                // cannot combine memberships that never existed at the same time.
-                if ($pipelineTransaction) {
-                    $this->_redis->pipeline();
-                }
-                $this->_redis->multi();
-                foreach ($batch as $id) {
-                    foreach ($tagKeys as $tagKey) {
-                        $this->_redis->sIsMember($tagKey, $id);
-                    }
-                }
-                $memberships = $this->_redis->exec();
-                if (!is_array($memberships) || count($memberships) !== count($batch) * $tagCount) {
-                    throw new CredisException('Incomplete tag membership results during matching-tag clean.');
-                }
-
+                $memberships = $this->_readMatchingTagMemberships($batch, $tagKeys);
                 $matches = array();
                 foreach (array_chunk($memberships, $tagCount) as $index => $membership) {
                     $present = array_sum($membership);
@@ -910,6 +894,46 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
                 $this->_removeByIds($matches);
             }
         } while ($cursor !== null && (string) $cursor !== '0');
+    }
+
+    protected function _readMatchingTagMemberships(array $ids, array $tagKeys): array
+    {
+        $expected = count($ids) * count($tagKeys);
+        try {
+            // Queue the transaction commands explicitly so phpredis sends the entire batch in one request.
+            $this->_redis->pipeline();
+            $this->_redis->rawCommand('MULTI', array());
+            foreach ($ids as $id) {
+                foreach ($tagKeys as $tagKey) {
+                    $this->_redis->rawCommand('SISMEMBER', array($tagKey, $id));
+                }
+            }
+            $memberships = $this->_redis->rawCommand('EXEC', array());
+
+            // Standalone Credis executes its queued transaction on raw EXEC. With phpredis,
+            // raw EXEC is queued and its nested reply is the last result from the pipeline.
+            if ($memberships === $this->_redis) {
+                $replies = $this->_redis->exec();
+                $memberships = false;
+                if (is_array($replies) && count($replies) === $expected + 2
+                    && in_array($replies[0], array(true, 'OK'), true)) {
+                    $memberships = $replies[$expected + 1];
+                }
+            }
+            if (!is_array($memberships) || count($memberships) !== $expected) {
+                throw new CredisException('Incomplete tag membership results during matching-tag clean.');
+            }
+            foreach ($memberships as $membership) {
+                if ($membership !== 0 && $membership !== 1) {
+                    throw new CredisException('Invalid tag membership result during matching-tag clean.');
+                }
+            }
+
+            return $memberships;
+        } catch (CredisException $e) {
+            $this->_redis->close(true);
+            throw $e;
+        }
     }
 
     /**
