@@ -939,6 +939,11 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
             $this->_loadSafeDeleteTagKeyScript();
         }
 
+        // phpredis before 4.0 answers EXISTS with a boolean, so there false does not mean that the command failed
+        $version = phpversion('redis');
+        $booleanExists = $version !== false && version_compare($version, '4.0.0', '<')
+            && empty($this->_clientOptions->forceStandalone);
+
         $allTags = (array) $this->_redis->sMembers(self::SET_TAGS);
         $exists = array(); // Global cache to reduce redundant EXISTS calls
 
@@ -948,6 +953,7 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
             // Credis handles this abstraction via the cursor parameter passed by reference
             $cursor = null;
             $totalNotExpired = 0;
+            $pages = 0;
 
             do {
                 // Use SSCAN to iterate through members in chunks
@@ -957,6 +963,8 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
                 if ($members === false) {
                     break;
                 }
+                $pages++;
+
                 // A page may be empty although the scan is not finished
                 if (empty($members)) {
                     continue;
@@ -984,7 +992,7 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
 
                     foreach ($toLookup as $index => $id) {
                         $existsVal = $pipelineResults[$index];
-                        if (!is_int($existsVal) && $existsVal !== true && !($existsVal === false && $this->_usesLegacyPhpRedis())) {
+                        if (!is_int($existsVal) && $existsVal !== true && !($existsVal === false && $booleanExists)) {
                             throw new CredisException('Invalid EXISTS pipeline result during garbage collection.');
                         }
                         $existsVal = (int) $existsVal;
@@ -1019,22 +1027,15 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
                 $this->_forgetEmptyTag($tag, $tagKey);
             }
 
-            // Give Redis some time to handle other requests
-            usleep(1000);
+            // Give Redis some time to handle other requests after a tag that took several commands to scan.
+            // A tag that fits in one page costs Redis next to nothing, and with many such tags the pauses
+            // would add up to most of the run.
+            if ($pages > 1) {
+                usleep(1000);
+            }
         }
 
         unset($exists);
-    }
-
-    private function _usesLegacyPhpRedis()
-    {
-        static $legacy;
-        if ($legacy === null) {
-            $version = phpversion('redis');
-            $legacy = $version !== false && version_compare($version, '4.0.0', '<');
-        }
-
-        return $legacy && empty($this->_clientOptions->forceStandalone);
     }
 
     /**
