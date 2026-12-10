@@ -843,8 +843,73 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
      */
     protected function _removeByMatchingTags($tags)
     {
-        $ids = $this->getIdsMatchingTags($tags);
-        $this->_removeByIds($ids);
+        $tagKeys = array_unique($this->_preprocessTagIds($tags));
+        $smallestTag = null;
+        $smallestSize = PHP_INT_MAX;
+        foreach ($tagKeys as $index => $tagKey) {
+            $size = $this->_redis->sCard($tagKey);
+            if ($size === 0) {
+                return;
+            }
+            if (!is_int($size)) {
+                throw new CredisException('Could not read tag size during matching-tag clean.');
+            }
+            if ($smallestTag === null || $size < $smallestSize) {
+                $smallestTag = $index;
+                $smallestSize = $size;
+            }
+        }
+        if ($smallestTag === null) {
+            return;
+        }
+
+        $scanKey = $tagKeys[$smallestTag];
+        $tagCount = count($tagKeys);
+        $batchSize = max(1, intdiv($this->_gcScanCount, $tagCount));
+        $pipelineTransaction = !extension_loaded('redis') || !empty($this->_clientOptions->forceStandalone);
+        $cursor = null;
+        do {
+            $previousCursor = $cursor;
+            $ids = $this->_redis->sscan($cursor, $scanKey, null, $this->_gcScanCount);
+            if ($ids === false) {
+                if ($cursor === $previousCursor && $cursor !== null && (string) $cursor !== '0') {
+                    throw new CredisException('Could not scan tag during matching-tag clean.');
+                }
+                continue;
+            }
+
+            if ($tagCount === 1) {
+                $this->_removeByIds($ids);
+                continue;
+            }
+
+            foreach (array_chunk($ids, $batchSize) as $batch) {
+                // Read each candidate's memberships in one transaction so concurrent saves
+                // cannot combine memberships that never existed at the same time.
+                if ($pipelineTransaction) {
+                    $this->_redis->pipeline();
+                }
+                $this->_redis->multi();
+                foreach ($batch as $id) {
+                    foreach ($tagKeys as $tagKey) {
+                        $this->_redis->sIsMember($tagKey, $id);
+                    }
+                }
+                $memberships = $this->_redis->exec();
+                if (!is_array($memberships) || count($memberships) !== count($batch) * $tagCount) {
+                    throw new CredisException('Incomplete tag membership results during matching-tag clean.');
+                }
+
+                $matches = array();
+                foreach (array_chunk($memberships, $tagCount) as $index => $membership) {
+                    $present = array_sum($membership);
+                    if ($present === $tagCount) {
+                        $matches[] = $batch[$index];
+                    }
+                }
+                $this->_removeByIds($matches);
+            }
+        } while ($cursor !== null && (string) $cursor !== '0');
     }
 
     /**
