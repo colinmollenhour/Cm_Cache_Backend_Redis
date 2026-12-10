@@ -55,7 +55,7 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
     public const DEFAULT_CONNECT_TIMEOUT = 2.5;
     public const DEFAULT_CONNECT_RETRIES = 1;
 
-    public const LUA_SAVE_SH1 = '1aa53383846dbeb66b01e7f17908449a96ddf717';
+    public const LUA_SAVE_SH1 = '0feb49aec8d2cc2320da39ec5d2617acbe2ef416';
     public const LUA_CLEAN_SH1 = '00fde01c28810fa4f6eccb9245649dd589819fb0';
     public const LUA_GC_SH1 = '0a71531291ec58a1b116d9787370b9179808a633';
     public const LUA_SAFE_DELETE_TAG_KEY_SH1 = '9af41155cf293a95fd1a39368fecfbe408362380';
@@ -64,7 +64,7 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
     public const LUA_SAVE_SCRIPT =
         "--!df flags=allow-undeclared-keys\n" .
         "local oldTags = redis.call('HGET', ARGV[1]..ARGV[9], ARGV[3]) ".
-        "redis.call('HMSET', ARGV[1]..ARGV[9], ARGV[2], ARGV[10], ARGV[3], ARGV[11], ARGV[4], ARGV[12], ARGV[5], ARGV[13]) ".
+        "redis.call('HSET', ARGV[1]..ARGV[9], ARGV[2], ARGV[10], ARGV[3], ARGV[11], ARGV[4], ARGV[12], ARGV[5], ARGV[13]) ".
         "if (ARGV[13] == '0') then ".
         "redis.call('EXPIRE', ARGV[1]..ARGV[9], ARGV[14]) ".
         "end ".
@@ -753,12 +753,25 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
         $this->_redis->pipeline()->multi();
 
         // Set the data
-        $result = $this->_redis->hMSet(self::PREFIX_KEY.$id, array(
-          self::FIELD_DATA => $this->_encodeData($data, $this->_compressData),
-          self::FIELD_TAGS => $this->_encodeData(implode(',', $tags), $this->_compressTags),
-          self::FIELD_MTIME => time(),
-          self::FIELD_INF => is_null($lifetime) ? 1 : 0,
-        ));
+        $key = self::PREFIX_KEY.$id;
+        $fields = array(
+            self::FIELD_DATA => $this->_encodeData($data, $this->_compressData),
+            self::FIELD_TAGS => $this->_encodeData(implode(',', $tags), $this->_compressTags),
+            self::FIELD_MTIME => time(),
+            self::FIELD_INF => is_null($lifetime) ? 1 : 0,
+        );
+        $phpRedisVersion = phpversion('redis');
+        if ($phpRedisVersion === false || $this->_clientOptions->forceStandalone
+            || version_compare($phpRedisVersion, '6.1.0', '>=')) {
+            $arguments = array();
+            foreach ($fields as $field => $value) {
+                $arguments[] = $field;
+                $arguments[] = $value;
+            }
+            $result = $this->_redis->hSet($key, ...$arguments);
+        } else {
+            $result = $this->_redis->hMSet($key, $fields);
+        }
         if (! $result) {
             throw new CredisException("Could not set cache key $id");
         }
