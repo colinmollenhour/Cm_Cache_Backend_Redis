@@ -163,6 +163,26 @@ class RedisBackendTest extends CommonExtendedBackendTest
         $this->assertTrue(in_array('bar2', $res));
     }
 
+    public function testCleanMatchingTagsAcrossScanPages(): void
+    {
+        $options = array('gc_scan_count' => 5, 'remove_chunk_size' => 3) + $this->getBackendOptions();
+        $backend = new Cm_Cache_Backend_Redis($options);
+        for ($i = 0; $i < 40; $i++) {
+            $tags = array('common', 'other');
+            $tags[] = $i % 2 === 0 ? 'matching' : 'different';
+            $backend->save('value', 'scan_match_' . $i, $tags);
+        }
+
+        $backend->save('value', 'missing_other_tag', array('common', 'matching'));
+        $this->assertTrue($backend->clean(Zend_Cache::CLEANING_MODE_MATCHING_TAG, array('common', 'other', 'matching')));
+        $this->assertTrue($backend->clean(Zend_Cache::CLEANING_MODE_MATCHING_TAG, array('common', 'unknown')));
+        for ($i = 0; $i < 40; $i++) {
+            $id = 'scan_match_' . $i;
+            $this->assertSame($i % 2 === 0 ? false : 'value', $backend->load($id));
+        }
+        $this->assertSame('value', $backend->load('missing_other_tag'));
+    }
+
     public function testCleanModeMatchingAnyTags(): void
     {
         $this->_instance->clean(Zend_Cache::CLEANING_MODE_MATCHING_ANY_TAG, array('tag999'));

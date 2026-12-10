@@ -856,8 +856,97 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
      */
     protected function _removeByMatchingTags($tags)
     {
-        $ids = $this->getIdsMatchingTags($tags);
-        $this->_removeByIds($ids);
+        $tagKeys = array_unique($this->_preprocessTagIds($tags));
+        $smallestTag = null;
+        $smallestSize = PHP_INT_MAX;
+        foreach ($tagKeys as $index => $tagKey) {
+            $size = $this->_redis->sCard($tagKey);
+            if ($size === 0) {
+                return;
+            }
+            if (!is_int($size)) {
+                throw new CredisException('Could not read tag size during matching-tag clean.');
+            }
+            if ($smallestTag === null || $size < $smallestSize) {
+                $smallestTag = $index;
+                $smallestSize = $size;
+            }
+        }
+        if ($smallestTag === null) {
+            return;
+        }
+
+        $scanKey = $tagKeys[$smallestTag];
+        $tagCount = count($tagKeys);
+        $batchSize = max(1, intdiv($this->_gcScanCount, $tagCount));
+        $cursor = null;
+        do {
+            $previousCursor = $cursor;
+            $ids = $this->_redis->sscan($cursor, $scanKey, null, $this->_gcScanCount);
+            if ($ids === false) {
+                if ($cursor === $previousCursor && $cursor !== null && (string) $cursor !== '0') {
+                    throw new CredisException('Could not scan tag during matching-tag clean.');
+                }
+                continue;
+            }
+
+            if ($tagCount === 1) {
+                $this->_removeByIds($ids);
+                continue;
+            }
+
+            foreach (array_chunk($ids, $batchSize) as $batch) {
+                $memberships = $this->_readMatchingTagMemberships($batch, $tagKeys);
+                $matches = array();
+                foreach (array_chunk($memberships, $tagCount) as $index => $membership) {
+                    $present = array_sum($membership);
+                    if ($present === $tagCount) {
+                        $matches[] = $batch[$index];
+                    }
+                }
+                $this->_removeByIds($matches);
+            }
+        } while ($cursor !== null && (string) $cursor !== '0');
+    }
+
+    protected function _readMatchingTagMemberships(array $ids, array $tagKeys): array
+    {
+        $expected = count($ids) * count($tagKeys);
+        try {
+            // Queue the transaction commands explicitly so phpredis sends the entire batch in one request.
+            $this->_redis->pipeline();
+            $this->_redis->rawCommand('MULTI', array());
+            foreach ($ids as $id) {
+                foreach ($tagKeys as $tagKey) {
+                    $this->_redis->rawCommand('SISMEMBER', array($tagKey, $id));
+                }
+            }
+            $memberships = $this->_redis->rawCommand('EXEC', array());
+
+            // Standalone Credis executes its queued transaction on raw EXEC. With phpredis,
+            // raw EXEC is queued and its nested reply is the last result from the pipeline.
+            if ($memberships === $this->_redis) {
+                $replies = $this->_redis->exec();
+                $memberships = false;
+                if (is_array($replies) && count($replies) === $expected + 2
+                    && in_array($replies[0], array(true, 'OK'), true)) {
+                    $memberships = $replies[$expected + 1];
+                }
+            }
+            if (!is_array($memberships) || count($memberships) !== $expected) {
+                throw new CredisException('Incomplete tag membership results during matching-tag clean.');
+            }
+            foreach ($memberships as $membership) {
+                if ($membership !== 0 && $membership !== 1) {
+                    throw new CredisException('Invalid tag membership result during matching-tag clean.');
+                }
+            }
+
+            return $memberships;
+        } catch (CredisException $e) {
+            $this->_redis->close(true);
+            throw $e;
+        }
     }
 
     /**
