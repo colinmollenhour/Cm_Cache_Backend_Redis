@@ -241,9 +241,24 @@ dragonfly --default_lua_flags="disable-atomicity"
  - Monitor your redis cache statistics with my modified [munin plugin](https://gist.github.com/1177716).
  - Enable persistent connections. Make sure that if you have multiple configurations connecting the persistent
    string is unique for each configuration so that "select" commands don't cause conflicts.
- - Increase your server's `lua-time-limit` if you are getting "BUSY" errors. This setting can also cause Redis Sentinel
-   to invoke fail-overs when you would probably prefer to let the Lua script finish and have clients wait a little longer. 
  - Use the `stats.php` script to inspect your cache to find over-sized or wasteful cache tags.
+
+### Diagnosing BUSY errors
+
+Redis can return `BUSY` to a client while a Lua script exceeds the server's busy-reply threshold.
+The command in the error can be separate from the operation running the script. Check the Redis
+slow log with `SLOWLOG GET` after the script finishes, and correlate it with the application logs
+to identify the cache operation. If the error occurs during a broad tag clean, measure the size
+of the affected tag sets and check the behavior on the current backend release.
+
+On a test Redis instance, compare the operation with `use_lua` disabled and measure both request
+latency and Redis load. Lua-disabled mode changes how tag operations are performed.
+Changing Redis's busy-reply threshold changes when other clients start seeing the error.
+It does not shorten script execution. See the
+[Redis script execution limits](https://redis.io/docs/latest/develop/programmability/#maximum-execution-time).
+
+If the error persists, report the backend, Credis, PHP and Redis versions, `use_lua` setting,
+operation, tag cardinalities, and relevant logs with secrets and cached data removed.
 
 ### Example Garbage Collection Script (Magento)
 
