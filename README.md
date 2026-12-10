@@ -122,6 +122,23 @@ Example configuration:
           </backend_options>
         </cache>
 
+#### Diagnosing READONLY errors
+
+When a cache write returns `READONLY You can't write against a read only replica`, check which
+Redis endpoint handled the write. Run `ROLE` on the Redis data endpoint using the application's
+connection settings. For a managed service, also verify the endpoint type in the service console.
+
+- For direct connections, `server` must direct writes to the primary. Use `load_from_slave` for
+  optional replica reads.
+- With Sentinel, `server` lists Sentinel endpoints. Ask Sentinel which Redis endpoint is primary
+  for the configured `sentinel_master`, then run `ROLE` against that Redis endpoint. Repeat the
+  check after a failover if errors persist. Use `load_from_slaves` for optional replica reads.
+
+When reporting a persistent cache error, include the backend, Credis, PHP and Redis versions, a
+stack trace, redacted cache backend options, and the Redis roles at the time of the error. Magento
+session storage has its own Redis configuration. A trace through `Cm\RedisSession\Handler`
+should be investigated using those session settings. [Redis ROLE reference](https://redis.io/docs/latest/commands/role/)
+
 ### Load Balancer or Service Discovery
 
 It is also possible to achieve high availability by using other methods where you can specify separate connection addresses for the
