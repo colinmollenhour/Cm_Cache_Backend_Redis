@@ -805,7 +805,11 @@ class Cm_Cache_Backend_Redis extends Zend_Cache_Backend implements Zend_Cache_Ba
             $this->_redis->sAdd(self::SET_IDS, $id);
         }
 
-        $this->_redis->exec();
+        $results = $this->_redis->exec();
+        $hashWrite = is_array($results) ? ($results[0] ?? false) : false;
+        if ($hashWrite !== true && !(is_int($hashWrite) && $hashWrite >= 0)) {
+            throw new CredisException("Could not set cache key $id");
+        }
 
         return true;
     }
